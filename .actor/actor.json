@@ -1,0 +1,10 @@
+{
+  "actorSpecification": 1,
+  "name": "private-web-relay",
+  "title": "Private Web Relay",
+  "description": "Authenticated HTTP and opt-in TCP relaying to operator-approved public destinations.",
+  "version": "0.3",
+  "buildTag": "latest",
+  "usesStandbyMode": true,
+  "dockerfile": "../Dockerfile"
+}

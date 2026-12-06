@@ -1,0 +1,10 @@
+.env
+.env.*
+/token.txt
+*.key
+*.pem
+/relay
+/relay.exe
+/relay-linux-*
+/dist/
+/*.tar.gz

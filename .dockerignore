@@ -1,0 +1,10 @@
+*
+!go.mod
+!go.sum
+!main.go
+!network.go
+!tcp.go
+!client.go
+!proxy.go
+!doctor.go
+!Dockerfile

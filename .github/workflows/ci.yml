@@ -1,0 +1,27 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+      - name: Test and vet
+        run: |
+          test -z "$(gofmt -l *.go)"
+          go mod download
+          go mod verify
+          go test -mod=readonly -race -timeout=20s ./...
+          go vet -mod=readonly ./...
+      - name: Build Actor image
+        run: docker build -t private-web-relay .

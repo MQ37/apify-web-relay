@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="160" height="160" role="img" aria-labelledby="title desc">
+  <title id="title">Private Web Relay</title>
+  <desc id="desc">Red Passage: an ivory signal line crosses an oxblood cross pattée in a circular medallion.</desc>
+  <circle cx="60" cy="60" r="51" fill="#f3e8cd" stroke="#702522" stroke-width="3"/>
+  <circle cx="60" cy="60" r="41" fill="none" stroke="#a68551" stroke-width="1"/>
+  <path d="M45 21h30c-6 10-9 20-9 33 12 0 23-3 33-9v30c-10-6-21-9-33-9 0 13 3 23 9 33H45c6-10 9-20 9-33-13 0-23 3-33 9V45c10 6 20 9 33 9 0-13-3-23-9-33Z" transform="translate(10 10) scale(.8333333333)" fill="#8c2928"/>
+  <path d="M28 66h23l9-10 9 10h23" fill="none" stroke="#f3e8cd" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
