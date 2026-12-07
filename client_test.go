@@ -22,19 +22,17 @@ func TestLocalProxyThroughActor(t *testing.T) {
 		_, _ = io.WriteString(w, "origin over TLS")
 	}))
 	defer origin.Close()
-	h, err := newRelay(testToken, "example.com", nil)
+	h, err := newRelay(testToken, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = h.enableTCP("example.com:443", func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if addr != "example.com:443" {
+	h.tcp = newTCPRelay(tcpLifetime, func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != "example.com:443" && addr != "1.1.1.1:443" && addr != "[2606:4700:4700::1111]:443" {
 			t.Errorf("unexpected upstream: %s", addr)
 		}
 		return (&net.Dialer{}).DialContext(ctx, network, origin.Listener.Addr().String())
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+
 	actor := httptest.NewTLSServer(h)
 	defer actor.Close()
 	c, err := newRelayClient(actor.URL, testToken, "")
@@ -42,7 +40,7 @@ func TestLocalProxyThroughActor(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.dialer.TLSClientConfig = actor.Client().Transport.(*http.Transport).TLSClientConfig
-	for _, mode := range []string{"socks5", "http-connect", "connect"} {
+	for _, mode := range []string{"socks5", "socks5-ipv4", "socks5-ipv6", "http-connect", "connect"} {
 		t.Run(mode, func(t *testing.T) {
 			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {
@@ -53,7 +51,8 @@ func TestLocalProxyThroughActor(t *testing.T) {
 			go func() {
 				defer close(done)
 				if socket, err := listener.AcceptTCP(); err == nil {
-					c.handleLocal(socket, mode, "example.com:443")
+					command, _, _ := strings.Cut(mode, "-ip")
+					c.handleLocal(socket, command, "example.com:443")
 				}
 			}()
 			raw, err := net.Dial("tcp", listener.Addr().String())
@@ -63,7 +62,7 @@ func TestLocalProxyThroughActor(t *testing.T) {
 			defer raw.Close()
 			_ = raw.SetDeadline(time.Now().Add(2 * time.Second))
 			switch mode {
-			case "socks5":
+			case "socks5", "socks5-ipv4", "socks5-ipv6":
 				talk := func(send, want []byte) {
 					t.Helper()
 					if _, err := raw.Write(send); err != nil {
@@ -75,7 +74,16 @@ func TestLocalProxyThroughActor(t *testing.T) {
 					}
 				}
 				talk([]byte{5, 1, 0}, []byte{5, 0})
-				talk(append(append([]byte{5, 1, 0, 3, 11}, []byte("example.com")...), 1, 187), []byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+				var request []byte
+				switch mode {
+				case "socks5-ipv4":
+					request = []byte{5, 1, 0, 1, 1, 1, 1, 1}
+				case "socks5-ipv6":
+					request = append([]byte{5, 1, 0, 4}, net.ParseIP("2606:4700:4700::1111").To16()...)
+				default:
+					request = append([]byte{5, 1, 0, 3, 11}, "example.com"...)
+				}
+				talk(append(request, 1, 187), []byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
 			case "http-connect":
 				if _, err := io.WriteString(raw, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"); err != nil {
 					t.Fatal(err)
@@ -111,16 +119,14 @@ func TestLocalProxyThroughActor(t *testing.T) {
 }
 
 func TestProxyDenials(t *testing.T) {
-	h, err := newRelay(testToken, "example.com", nil)
+	h, err := newRelay(testToken, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.enableTCP("example.com:443", func(context.Context, string, string) (net.Conn, error) {
+	h.tcp = newTCPRelay(tcpLifetime, func(context.Context, string, string) (net.Conn, error) {
 		t.Error("denied destination reached dial")
 		return nil, io.EOF
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	actor := httptest.NewTLSServer(h)
 	defer actor.Close()
 	c, err := newRelayClient(actor.URL, testToken, "")
@@ -130,9 +136,9 @@ func TestProxyDenials(t *testing.T) {
 	c.dialer.TLSClientConfig = actor.Client().Transport.(*http.Transport).TLSClientConfig
 	for _, tc := range []struct{ name, mode, input, want string }{
 		{"wrong method", "http-connect", "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n", "HTTP/1.1 405"},
-		{"wrong port", "http-connect", "CONNECT example.com:444 HTTP/1.1\r\nHost: example.com:444\r\n\r\n", "HTTP/1.1 403"},
+		{"block metadata via CONNECT", "http-connect", "CONNECT 169.254.169.254:80 HTTP/1.1\r\nHost: 169.254.169.254:80\r\n\r\n", "HTTP/1.1 403"},
 		{"bad authentication offer", "socks5", "\x05\x01\x02", "\x05\xff"},
-		{"reject IPv4 literal", "socks5", "\x05\x01\x00\x05\x01\x00\x01\x7f\x00\x00\x01\x01\xbb", "\x05\x00\x05\x08"},
+		{"block IPv4 loopback via SOCKS5", "socks5", "\x05\x01\x00\x05\x01\x00\x01\x7f\x00\x00\x01\x01\xbb", "\x05\x00\x05\x02"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -163,11 +169,11 @@ func TestProxyDenials(t *testing.T) {
 }
 
 func TestDoctorDistinguishesActorErrors(t *testing.T) {
-	h, err := newRelay(testToken, "example.com", nil)
+	h, err := newRelay(testToken, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.enableTCP("example.com:443,example.com:444,example.com:445", func(ctx context.Context, network, addr string) (net.Conn, error) {
+	h.tcp = newTCPRelay(tcpLifetime, func(ctx context.Context, network, addr string) (net.Conn, error) {
 		switch addr {
 		case "example.com:443":
 			return nil, errTCPDNS
@@ -176,14 +182,11 @@ func TestDoctorDistinguishesActorErrors(t *testing.T) {
 		default:
 			return nil, io.EOF
 		}
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	actor := httptest.NewTLSServer(h)
 	defer actor.Close()
 	for _, tc := range []struct{ key, target, want string }{
 		{"incorrect", "example.com:443", "relay key"},
-		{testToken, "example.com:999", "allowlist"},
 		{testToken, "example.com:443", "DNS"},
 		{testToken, "example.com:444", "non-public"},
 		{testToken, "example.com:445", "upstream TCP"},
@@ -201,22 +204,15 @@ func TestDoctorDistinguishesActorErrors(t *testing.T) {
 }
 
 func TestDoctorSoakAndLifetime(t *testing.T) {
-	h, err := newRelay(testToken, "example.com", nil)
+	h, err := newRelay(testToken, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.enableTCP("example.com:443", func(context.Context, string, string) (net.Conn, error) {
+	h.tcp = newTCPRelay(15*time.Minute, func(context.Context, string, string) (net.Conn, error) {
 		a, b := net.Pipe()
 		go func() { defer b.Close(); _, _ = io.Copy(io.Discard, b) }()
 		return a, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	lifetime, err := parseTCPLifetime("900")
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.tcp.lifetime = lifetime
+	})
 	actor := httptest.NewTLSServer(h)
 	defer actor.Close()
 	c, err := newRelayClient(actor.URL, testToken, "")
@@ -229,7 +225,7 @@ func TestDoctorSoakAndLifetime(t *testing.T) {
 		!strings.Contains(out.String(), "configured lifetime 15m0s") || !strings.Contains(out.String(), "TCP soak: OK") {
 		t.Fatalf("doctor soak: %v, %q", err, out.String())
 	}
-	if err := c.doctor(io.Discard, actor.Client(), "example.com:443", lifetime); err == nil || !strings.Contains(err.Error(), "before the negotiated") {
+	if err := c.doctor(io.Discard, actor.Client(), "example.com:443", 15*time.Minute); err == nil || !strings.Contains(err.Error(), "before the negotiated") {
 		t.Fatalf("invalid soak: %v", err)
 	}
 	for _, input := range []string{"9", "1801", "10m", "-1", "18446744073709551616"} {

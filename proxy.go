@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 )
 
@@ -38,17 +39,33 @@ func readSOCKS(socket *net.TCPConn) (string, error) {
 		return rejectSOCKS(socket, 1)
 	case buf[1] != 1:
 		return rejectSOCKS(socket, 7)
-	case buf[3] != 3:
+	}
+	var size int
+	addressType := buf[3]
+	switch addressType {
+	case 1:
+		size = 4
+	case 4:
+		size = 16
+	case 3:
+		if _, err := io.ReadFull(socket, buf[:1]); err != nil || buf[0] == 0 {
+			return rejectSOCKS(socket, 8)
+		}
+		size = int(buf[0])
+	default:
 		return rejectSOCKS(socket, 8)
 	}
-	if _, err := io.ReadFull(socket, buf[:1]); err != nil || buf[0] == 0 {
-		return rejectSOCKS(socket, 8)
-	}
-	size := int(buf[0])
 	if _, err := io.ReadFull(socket, buf[:size+2]); err != nil {
 		return "", err
 	}
-	target := tcpTarget(net.JoinHostPort(string(buf[:size]), strconv.Itoa(int(binary.BigEndian.Uint16(buf[size:size+2])))))
+	var host string
+	if addressType == 3 {
+		host = string(buf[:size])
+	} else {
+		ip, _ := netip.AddrFromSlice(buf[:size])
+		host = ip.String()
+	}
+	target := tcpTarget(net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(buf[size:size+2])))))
 	if target == "" {
 		return rejectSOCKS(socket, 8)
 	}

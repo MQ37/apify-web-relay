@@ -1,4 +1,4 @@
-module web-relay
+module github.com/MQ37/apify-web-relay
 
 go 1.25.0
 

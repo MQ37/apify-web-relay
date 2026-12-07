@@ -56,7 +56,7 @@ func TestRelayHTTP(t *testing.T) {
 	}
 	transport.TLSClientConfig.ServerName = "example.com"
 	// httptest's bundled certificate is issued for example.com.
-	h, err := newRelay(testToken, "example.com", transport)
+	h, err := newRelay(testToken, transport)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestRelayHTTP(t *testing.T) {
 }
 
 func TestRejectsOutsideContract(t *testing.T) {
-	h, err := newRelay(testToken, "example.com", nil)
+	h, err := newRelay(testToken, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,9 +94,11 @@ func TestRejectsOutsideContract(t *testing.T) {
 		want                   int
 	}{
 		{"auth", "https://example.com", "GET", "wrong", 0, 401},
-		{"domain", "https://other.example", "GET", testToken, 0, 403},
+		{"unqualified name", "https://localhost", "GET", testToken, 0, 400},
 		{"literal", "http://127.0.0.1", "GET", testToken, 0, 403},
-		{"port", "https://example.com:8443", "GET", testToken, 0, 403},
+		{"metadata", "http://169.254.169.254", "GET", testToken, 0, 403},
+		{"mapped private", "https://[::ffff:10.0.0.1]", "GET", testToken, 0, 403},
+		{"bad port", "https://example.com:65536", "GET", testToken, 0, 400},
 		{"scheme", "file:///etc/hosts", "GET", testToken, 0, 400},
 		{"userinfo", "https://user@example.com", "GET", testToken, 0, 400},
 		{"connect", "https://example.com", "CONNECT", testToken, 0, 405},

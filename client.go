@@ -72,12 +72,10 @@ func (c *relayClient) open(ctx context.Context, target string) (*websocket.Conn,
 		switch resp.Header.Get(relayErrorHeader) {
 		case "relay-key":
 			stage = "invalid relay key"
-		case "allowlist":
-			stage = "destination not on TCP allowlist"
 		case "dns":
 			stage = "upstream DNS lookup failed"
 		case "non-public":
-			stage = "DNS resolved to a non-public address"
+			stage = "non-public destination blocked"
 		case "upstream":
 			stage = "upstream TCP connection failed"
 		case "busy":
@@ -104,10 +102,10 @@ func runRelayClient(mode string, args []string) error {
 	var soak *time.Duration
 	switch mode {
 	case "doctor":
-		destination = options.String("target", "", "approved DNS host:port")
+		destination = options.String("target", "", "hostname or IP with TCP port")
 		soak = options.Duration("soak", 0, "verify the tunnel stays open for this duration")
 	case "connect":
-		destination = options.String("target", "", "approved DNS host:port")
+		destination = options.String("target", "", "hostname or IP with TCP port")
 		listen = options.String("listen", "127.0.0.1:9443", "loopback TCP listener")
 	case "socks5":
 		listen = options.String("listen", "127.0.0.1:1080", "loopback SOCKS5 listener")
@@ -129,7 +127,7 @@ func runRelayClient(mode string, args []string) error {
 	if destination != nil {
 		target = tcpTarget(*destination)
 		if target == "" {
-			return errors.New("-target must be a DNS host:port")
+			return errors.New("-target must be host:port (use brackets for IPv6)")
 		}
 	}
 	c, err := newRelayClient(*actor, os.Getenv("RELAY_KEY"), os.Getenv("APIFY_TOKEN"))

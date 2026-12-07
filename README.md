@@ -2,9 +2,9 @@
 
 # Private Web Relay
 
-**Give an agent a local proxy with an Apify exit, without exposing an open proxy.**
+**Use curl, Git, or netcat to reach the public internet through Apify.**
 
-Run a private [Apify Server Actor](https://docs.apify.com/actors/development/programming-interface/server-actors.md) and connect to it with a single static Go binary. The Actor authenticates each request, checks operator-approved destinations, and forwards traffic. No containers or application changes are required on the client once you have the binary.
+The client listens on your machine. Your tools connect to it, and an authenticated [Apify Server Actor](https://docs.apify.com/actors/development/programming-interface/server-actors.md) opens the connection to the destination. There's no per-site setup. Scripts can also call the Actor’s HTTP API without running the client.
 
 | If you have… | Use… |
 | --- | --- |
@@ -12,6 +12,16 @@ Run a private [Apify Server Actor](https://docs.apify.com/actors/development/pro
 | A tool configured with `HTTPS_PROXY` | Local **HTTP CONNECT**; origin TLS stays end to end |
 | netcat or any raw TCP client | A fixed **loopback port** mapped to one remote destination |
 | An HTTP-capable agent with no proxy setting | The Actor’s **HTTP relay API** |
+
+## Install
+
+With Go 1.25 or newer:
+
+```sh
+go install github.com/MQ37/apify-web-relay@latest
+```
+
+Run `apify-web-relay` from your Go bin directory (`$GOBIN`, or `$(go env GOPATH)/bin` by default). For a local checkout, use `go install .`.
 
 ## Configure it privately
 
@@ -21,20 +31,21 @@ Run a private [Apify Server Actor](https://docs.apify.com/actors/development/pro
    | Variable | Value |
    | --- | --- |
    | `RELAY_KEY` | Required; secret. Generate 32 random bytes, encoded as hex or unpadded base64url. |
-   | `RELAY_ALLOWED_HOSTS` | Required; exact public DNS hostnames for HTTP, e.g. `example.com`. |
-   | `RELAY_TCP_TARGETS` | Optional; exact DNS `host:port` pairs, e.g. `example.com:80,example.com:443`. TCP is disabled if unset. |
+   | `RELAY_TCP_ENABLED` | Optional; set `true` to enable TCP, SOCKS5, and HTTP CONNECT. HTTP forwarding works without it. |
    | `RELAY_TCP_LIFETIME_SECONDS` | Optional; integer `10–1800`. Defaults to `120`. The hosted gateway or origin may close the connection sooner. |
 
 3. Use a scoped Apify token with permission to call the Actor. On the client, inject `APIFY_TOKEN` and `RELAY_KEY` through your secret manager. Set `ACTOR_URL` to the Server origin without a trailing slash. The Apify token is sent in `X-Apify-Authorization`; the separate `X-Relay-Key` is checked by the Actor.[2] Never put either credential in a URL.
 
+Upgrading from an earlier build? Remove `RELAY_ALLOWED_HOSTS` and `RELAY_TCP_TARGETS` before switching builds; the new build refuses to start while either remains configured, rather than silently widening an existing deployment. If TCP was enabled and you want to keep it enabled, set `RELAY_TCP_ENABLED=true`.
+
 ## Quick start
 
-Build with Go 1.25 or newer (`go build -trimpath -o relay .`), or use the matching client binary if your distribution provides one. The commands below assume `example.com:443` is allowlisted.
+The TCP examples assume `RELAY_TCP_ENABLED=true`.
 
-**SOCKS5** (`CONNECT`, DNS names only; no `BIND` or `UDP ASSOCIATE`):
+**SOCKS5** (`CONNECT` to DNS names or public IP addresses; no `BIND` or `UDP ASSOCIATE`):
 
 ```sh
-./relay socks5 -url "$ACTOR_URL" -listen 127.0.0.1:1080
+apify-web-relay socks5 -url "$ACTOR_URL" -listen 127.0.0.1:1080
 ```
 
 In another shell:
@@ -43,12 +54,12 @@ In another shell:
 curl --proxy socks5h://127.0.0.1:1080 https://example.com/
 ```
 
-Use `socks5h`, not `socks5`, with curl: the latter sends the resolved IP, which the relay rejects.
+Use `socks5h` to resolve DNS on the Actor. With `socks5`, curl resolves locally and sends the IP instead.
 
 **HTTP CONNECT** (authority-form only; not a plaintext HTTP forward proxy):
 
 ```sh
-./relay http-connect -url "$ACTOR_URL" -listen 127.0.0.1:8081
+apify-web-relay http-connect -url "$ACTOR_URL" -listen 127.0.0.1:8081
 ```
 
 In another shell:
@@ -59,10 +70,10 @@ HTTPS_PROXY=http://127.0.0.1:8081 curl https://example.com/
 
 ### TCP with netcat or other socket clients
 
-For unmodified TCP programs, use a fixed local port. This example requires `example.com:80` in `RELAY_TCP_TARGETS`.
+For unmodified TCP programs, use a fixed local port.
 
 ```sh
-./relay connect -url "$ACTOR_URL" -target example.com:80 -listen 127.0.0.1:9080
+apify-web-relay connect -url "$ACTOR_URL" -target example.com:80 -listen 127.0.0.1:9080
 ```
 
 In another shell:
@@ -85,7 +96,7 @@ printf 'X-Apify-Authorization: Bearer %s\nX-Relay-Key: %s\n' "$APIFY_TOKEN" "$RE
 | Field | Contract |
 | --- | --- |
 | `POST /v1/relay` | Outer request is always POST. Its raw body becomes the upstream request body. |
-| `X-Relay-Target` | Absolute HTTP(S) URL on port 80 or 443 respectively. No userinfo or fragment. |
+| `X-Relay-Target` | Absolute HTTP(S) URL with a public DNS name or IP. Defaults to port 80 or 443 respectively; explicit ports are supported. No userinfo or fragment. |
 | `X-Relay-Method` | Defaults to `GET`. Supports valid upstream method tokens except `CONNECT` and `TRACE`. |
 | Request `X-Relay-Headers` | Optional unpadded base64url of a UTF-8 JSON object mapping names to arrays of values. Relay, Apify, framing, forwarding and hop-by-hop fields are stripped. |
 | Outer `200` with `X-Relay-Status` | Upstream returned a response. Use this header for the upstream status; redirects are not followed. |
@@ -98,22 +109,22 @@ HTTP limits per run: eight concurrent requests, 8 MiB uploads, 64 MiB downloads,
 ## Diagnose and measure
 
 ```sh
-./relay doctor -url "$ACTOR_URL" -target example.com:443
+apify-web-relay doctor -url "$ACTOR_URL" -target example.com:443
 ```
 
-Doctor checks Actor readiness, the authenticated WebSocket upgrade and the upstream TCP connection without sending application data. On this Actor version it distinguishes relay auth, the allowlist, DNS failure, non-public resolution, upstream dial failure, and capacity. Errors from the platform or older builds can be less specific.
+Doctor checks Actor readiness, the authenticated WebSocket upgrade and the upstream TCP connection without sending application data. On this Actor version it distinguishes relay auth, DNS failure, non-public resolution, upstream dial failure, and capacity. Errors from the platform or older builds can be less specific.
 
-For longer sessions, first use a private deployment and an approved test service you control that stays connected without application traffic. Set the Actor lifetime above the probe duration (e.g. `RELAY_TCP_LIFETIME_SECONDS=600` for a 5-minute probe):
+For longer sessions, first use a private deployment and a test service you control that stays connected without application traffic. Set the Actor lifetime above the probe duration (e.g. `RELAY_TCP_LIFETIME_SECONDS=600` for a 5-minute probe):
 
 ```sh
-./relay doctor -url "$ACTOR_URL" -target "$TEST_TARGET" -soak 5m
+apify-web-relay doctor -url "$ACTOR_URL" -target "$TEST_TARGET" -soak 5m
 ```
 
 The probe requires a WebSocket pong after the full duration. It measures the connection with keepalives, not the gateway’s raw idle timeout or the target application’s health. The Actor sends a WebSocket ping every 20 seconds; pings never extend the configured lifetime. There is no automatic replay or reconnection of a dropped TCP stream. Stock `0.2` clients keep their original two-minute limit; new clients use a two-minute fallback if the server does not advertise a valid lifetime.
 
 ## Security and operations
 
-- Exact hostname allowlists only. No wildcards or IP literals. The Actor validates every DNS answer and dials only the validated address; private and special-use ranges are denied.
+- Anyone with access to the Actor and its relay key can reach public destinations. The Actor checks literal IPs and every DNS answer before dialing a validated address. Loopback, private, link-local (including cloud metadata), and special-use ranges remain blocked. Apify's own outbound restrictions still apply.
 - TCP allows two tunnels per Actor run and at most 64 MiB in **each** direction per tunnel. Parallel runs have separate limits. Configure Apify account usage limits if you need an overall spending cap.
 - A completed tunnel emits byte counts, duration, and close code. Connection logs omit destinations, payloads, and credentials. See [SECURITY.md](SECURITY.md) for the trust boundary and report guidance.
 - The TCP transport is an authenticated binary [WebSocket](https://www.rfc-editor.org/rfc/rfc6455) at `/v1/tcp`. Empty binary messages represent TCP FIN. No UDP, transparent browser proxy, or OS-wide VPN is provided. Apify documents HTTP ingress rather than arbitrary exposed ports.[1][3]

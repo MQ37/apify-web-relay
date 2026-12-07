@@ -25,11 +25,28 @@ func newPublicDial() func(context.Context, string, string) (net.Conn, error) {
 	return publicDial(net.DefaultResolver.LookupNetIP, dialer.DialContext)
 }
 
+// normalizeHost accepts a DNS name or unscoped IP literal, not a local name.
+func normalizeHost(raw string) string {
+	if ip, err := netip.ParseAddr(raw); err == nil {
+		if ip.Zone() != "" {
+			return ""
+		}
+		return ip.String()
+	}
+	host := strings.ToLower(strings.TrimSuffix(raw, "."))
+	if !dnsName(host) {
+		return ""
+	}
+	return host
+}
+
+func nonPublicLiteral(host string) bool {
+	ip, err := netip.ParseAddr(host)
+	return err == nil && !publicAddr(ip)
+}
+
 func dnsName(s string) bool {
 	if len(s) > 253 || !strings.Contains(s, ".") {
-		return false
-	}
-	if _, err := netip.ParseAddr(s); err == nil {
 		return false
 	}
 	for label := range strings.SplitSeq(s, ".") {
@@ -59,7 +76,11 @@ var blocked = []netip.Prefix{
 }
 
 func publicAddr(ip netip.Addr) bool {
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Zone() != "" || (!ip.Is4() && !globalIPv6.Contains(ip)) {
+	if ip.Zone() != "" {
+		return false
+	}
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || (!ip.Is4() && !globalIPv6.Contains(ip)) {
 		return false
 	}
 	for _, prefix := range blocked {
@@ -72,23 +93,30 @@ func publicAddr(ip netip.Addr) bool {
 
 var (
 	errTCPDNS     = errors.New("upstream DNS lookup failed")
-	errTCPAddress = errors.New("non-public upstream DNS answer")
+	errTCPAddress = errors.New("non-public upstream address")
 )
 
 func publicDial(lookup func(context.Context, string, string) ([]netip.Addr, error), dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
-		if err != nil || network != "tcp" || !dnsName(host) || !validPort(port) {
+		host = normalizeHost(host)
+		if err != nil || network != "tcp" || host == "" || !validPort(port) {
 			return nil, errors.New("upstream address forbidden")
 		}
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if !publicAddr(ip) {
+				return nil, errTCPAddress
+			}
+			return dial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		}
 		ips, err := lookup(ctx, "ip", host+".")
 		if err != nil || len(ips) == 0 {
 			return nil, errTCPDNS
 		}
 		for _, ip := range ips {
-			if !publicAddr(ip.Unmap()) {
+			if !publicAddr(ip) {
 				return nil, errTCPAddress
 			}
 		}

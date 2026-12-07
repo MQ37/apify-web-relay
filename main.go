@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -32,30 +33,21 @@ const (
 
 type relay struct {
 	key      [sha256.Size]byte
-	hosts    map[string]struct{}
 	upstream http.RoundTripper
 	slots    chan struct{}
 	tcp      *tcpRelay
 }
 
-func newRelay(token, hosts string, upstream http.RoundTripper) (*relay, error) {
+func newRelay(token string, upstream http.RoundTripper) (*relay, error) {
 	if len(token) < 32 || len(token) > 256 || strings.IndexFunc(token, func(c rune) bool {
 		return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_')
 	}) >= 0 {
 		return nil, errors.New("RELAY_KEY must use 32–256 base64url characters")
 	}
-	allowed := make(map[string]struct{})
-	for _, entry := range strings.Split(hosts, ",") {
-		host := strings.ToLower(strings.TrimSpace(entry))
-		if !dnsName(host) {
-			return nil, errors.New("RELAY_ALLOWED_HOSTS must list exact DNS hostnames")
-		}
-		allowed[host] = struct{}{}
-	}
 	if upstream == nil {
 		upstream = outboundTransport()
 	}
-	return &relay{key: sha256.Sum256([]byte(token)), hosts: allowed, upstream: upstream, slots: make(chan struct{}, maxParallel)}, nil
+	return &relay{key: sha256.Sum256([]byte(token)), upstream: upstream, slots: make(chan struct{}, maxParallel)}, nil
 }
 
 func (h *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -103,16 +95,21 @@ func (h *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "expected an absolute HTTP(S) URL without credentials or fragment", http.StatusBadRequest)
 		return
 	}
-	host := strings.ToLower(target.Hostname())
-	expectedPort := "80"
-	if target.Scheme == "https" {
-		expectedPort = "443"
+	host, port := normalizeHost(target.Hostname()), target.Port()
+	if host == "" || (port != "" && !validPort(port)) || strings.HasSuffix(target.Host, ":") {
+		http.Error(w, "invalid upstream host or port", http.StatusBadRequest)
+		return
 	}
-	if _, ok := h.hosts[host]; !ok || (target.Host != target.Hostname() && target.Port() != expectedPort) {
-		http.Error(w, "destination not allowed", http.StatusForbidden)
+	if nonPublicLiteral(host) {
+		http.Error(w, "non-public destination blocked", http.StatusForbidden)
 		return
 	}
 	target.Host = host
+	if port != "" {
+		target.Host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		target.Host = "[" + host + "]"
+	}
 	headers, err := requestHeaders(r.Header.Get(metadataHeader))
 	if err != nil {
 		http.Error(w, "invalid upstream header metadata", http.StatusBadRequest)
@@ -150,7 +147,9 @@ func (h *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	out.Header = headers
 	resp, err := h.upstream.RoundTrip(out)
 	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if errors.Is(err, errTCPAddress) {
+			http.Error(w, "non-public destination blocked", http.StatusForbidden)
+		} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			http.Error(w, "upstream timed out", http.StatusGatewayTimeout)
 		} else {
 			http.Error(w, "upstream request failed", http.StatusBadGateway)
@@ -277,19 +276,25 @@ func main() {
 		}
 		return
 	}
-	h, err := newRelay(os.Getenv("RELAY_KEY"), os.Getenv("RELAY_ALLOWED_HOSTS"), nil)
-	if err != nil {
-		log.Fatal(err)
+	for _, name := range []string{"RELAY_ALLOWED_HOSTS", "RELAY_TCP_TARGETS"} {
+		if _, present := os.LookupEnv(name); present {
+			log.Fatal("remove ", name, ": this version serves the public internet without destination lists")
+		}
 	}
-	if err := h.enableTCP(os.Getenv("RELAY_TCP_TARGETS"), nil); err != nil {
+	h, err := newRelay(os.Getenv("RELAY_KEY"), nil)
+	if err != nil {
 		log.Fatal(err)
 	}
 	lifetime, err := parseTCPLifetime(os.Getenv("RELAY_TCP_LIFETIME_SECONDS"))
 	if err != nil {
 		log.Fatal(err)
 	}
-	if h.tcp != nil {
-		h.tcp.lifetime = lifetime
+	switch os.Getenv("RELAY_TCP_ENABLED") {
+	case "true":
+		h.tcp = newTCPRelay(lifetime, nil)
+	case "", "false":
+	default:
+		log.Fatal("RELAY_TCP_ENABLED must be true or false")
 	}
 	port := os.Getenv("ACTOR_WEB_SERVER_PORT")
 	if port == "" {

@@ -50,19 +50,17 @@ func TestTCPWebSocketRoundTrip(t *testing.T) {
 		_, err = conn.Write(reply)
 		origin <- err
 	}()
-	h, err := newRelay(testToken, "example.com", nil)
+	h, err := newRelay(testToken, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.enableTCP("example.com:2222", func(ctx context.Context, network, addr string) (net.Conn, error) {
+	h.tcp = newTCPRelay(tcpLifetime, func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if network != "tcp" || addr != "example.com:2222" {
 			t.Errorf("unexpected dial: %s %s", network, addr)
 			return nil, io.ErrUnexpectedEOF
 		}
 		return (&net.Dialer{}).DialContext(ctx, network, listener.Addr().String())
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	server := httptest.NewTLSServer(h)
 	defer server.Close()
 	dialer := websocket.Dialer{TLSClientConfig: server.Client().Transport.(*http.Transport).TLSClientConfig, HandshakeTimeout: 2 * time.Second}
@@ -108,7 +106,7 @@ func TestTCPWebSocketRoundTrip(t *testing.T) {
 }
 
 func TestTCPEndpointPolicy(t *testing.T) {
-	h, err := newRelay(testToken, "example.com", nil)
+	h, err := newRelay(testToken, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,28 +129,24 @@ func TestTCPEndpointPolicy(t *testing.T) {
 		}
 	}
 	check(testToken, "example.com:2222", "", 404)
-	for _, value := range []string{"127.0.0.1:443", "*.example.com:443", "example.com:0", "example.com:65536", "example.com:00443"} {
-		if err := h.enableTCP(value, dial); err == nil {
-			t.Errorf("bad configuration accepted: %s", value)
-		}
-	}
-	if err := h.enableTCP("example.com:2222", dial); err != nil {
-		t.Fatal(err)
-	}
+	h.tcp = newTCPRelay(tcpLifetime, dial)
 	check("wrong", "example.com:2222", "", 401)
-	check(testToken, "example.com:443", "", 403)
-	check(testToken, "other.example:2222", "", 403)
+	check(testToken, "127.0.0.1:443", "", 403)
+	check(testToken, "[::ffff:127.0.0.1]:443", "", 403)
+	check(testToken, "*.example.com:443", "", 400)
+	check(testToken, "example.com:65536", "", 400)
+	check(testToken, "other.example:2222", "", 426)
 	check(testToken, "example.com:2222", "https://example.com", 403)
 	check(testToken, "example.com:2222", "", 426)
 }
 
 func TestTCPHardDeadlineReleasesIdleOrigin(t *testing.T) {
-	h, err := newRelay(testToken, "example.com", nil)
+	h, err := newRelay(testToken, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	closed := make(chan struct{})
-	if err := h.enableTCP("example.com:443", func(context.Context, string, string) (net.Conn, error) {
+	h.tcp = newTCPRelay(100*time.Millisecond, func(context.Context, string, string) (net.Conn, error) {
 		a, b := net.Pipe()
 		go func() {
 			defer b.Close()
@@ -160,10 +154,7 @@ func TestTCPHardDeadlineReleasesIdleOrigin(t *testing.T) {
 			close(closed)
 		}()
 		return a, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	h.tcp.lifetime = 100 * time.Millisecond
+	})
 	server := httptest.NewTLSServer(h)
 	defer server.Close()
 	c, err := newRelayClient(server.URL, testToken, "")

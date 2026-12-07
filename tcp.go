@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -25,7 +24,6 @@ const (
 )
 
 type tcpRelay struct {
-	targets  map[string]struct{}
 	dial     func(context.Context, string, string) (net.Conn, error)
 	slots    chan struct{}
 	lifetime time.Duration
@@ -56,30 +54,19 @@ func negotiatedLifetime(h http.Header) time.Duration {
 }
 
 func tcpTarget(s string) string {
-	host, port, err := net.SplitHostPort(strings.ToLower(s))
-	if err != nil || !dnsName(host) || !validPort(port) {
+	host, port, err := net.SplitHostPort(s)
+	host = normalizeHost(host)
+	if err != nil || host == "" || !validPort(port) {
 		return ""
 	}
 	return net.JoinHostPort(host, port)
 }
 
-func (h *relay) enableTCP(config string, dial func(context.Context, string, string) (net.Conn, error)) error {
-	if config == "" {
-		return nil
-	}
-	targets := make(map[string]struct{})
-	for entry := range strings.SplitSeq(config, ",") {
-		target := tcpTarget(strings.TrimSpace(entry))
-		if target == "" {
-			return errors.New("RELAY_TCP_TARGETS must list exact DNS host:port pairs")
-		}
-		targets[target] = struct{}{}
-	}
+func newTCPRelay(lifetime time.Duration, dial func(context.Context, string, string) (net.Conn, error)) *tcpRelay {
 	if dial == nil {
 		dial = newPublicDial()
 	}
-	h.tcp = &tcpRelay{targets: targets, dial: dial, slots: make(chan struct{}, tcpParallel), lifetime: tcpLifetime}
-	return nil
+	return &tcpRelay{dial: dial, slots: make(chan struct{}, tcpParallel), lifetime: lifetime}
 }
 
 var tcpUpgrader = websocket.Upgrader{
@@ -94,9 +81,18 @@ func (h *tcpRelay) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := tcpTarget(r.Header.Get(targetHeader))
-	if _, ok := h.targets[target]; !ok || len(r.Header.Values(targetHeader)) != 1 || len(r.Header.Values("Origin")) != 0 {
-		w.Header().Set(relayErrorHeader, "allowlist")
-		http.Error(w, "TCP destination or origin not allowed", http.StatusForbidden)
+	if target == "" || len(r.Header.Values(targetHeader)) != 1 {
+		http.Error(w, "invalid TCP destination", http.StatusBadRequest)
+		return
+	}
+	if len(r.Header.Values("Origin")) != 0 {
+		http.Error(w, "browser origin not allowed", http.StatusForbidden)
+		return
+	}
+	host, _, _ := net.SplitHostPort(target)
+	if nonPublicLiteral(host) {
+		w.Header().Set(relayErrorHeader, "non-public")
+		http.Error(w, "non-public destination blocked", http.StatusForbidden)
 		return
 	}
 	key, keyErr := base64.StdEncoding.DecodeString(r.Header.Get("Sec-WebSocket-Key"))
@@ -121,7 +117,9 @@ func (h *tcpRelay) serve(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, errTCPDNS):
 			stage = "dns"
 		case errors.Is(err, errTCPAddress):
-			stage = "non-public"
+			w.Header().Set(relayErrorHeader, "non-public")
+			http.Error(w, "non-public destination blocked", http.StatusForbidden)
+			return
 		}
 		w.Header().Set(relayErrorHeader, stage)
 		http.Error(w, "TCP connection failed", http.StatusBadGateway)
